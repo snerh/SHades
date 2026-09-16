@@ -43,7 +43,7 @@ end
 function from_file(file)
 	Log.printlog("Sol calibr reading from file ", file)
     mx = DF.readdlm(file)
-    Calibr.T(mx[2:end,1], Int64.(round.(mx[2:end,2])), mx[1,2])
+    Calibr.T(mx[1:end,1], Int64.(round.(mx[1:end,2])))
 end
 end
 
