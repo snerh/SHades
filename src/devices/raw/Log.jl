@@ -1,13 +1,13 @@
 module Log
-	#lk = ReentrantLock()
+	lk = ReentrantLock()
 	function printlog(s...)
 		#println(s...)
-		#lock(lk)
+		lock(lk)
 		#Threads.@spawn (
 		open("log.txt","a";lock=true) do io
 			println(io,s...)
 		end
 		#)# Threads
-		#unlock(lk)
+		unlock(lk)
 	end
 end

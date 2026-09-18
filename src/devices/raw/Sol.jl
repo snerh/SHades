@@ -101,6 +101,30 @@ function readl2(s, timeout, stop='\n')
         end
     end
 end
+function readl2(s, timeout, stop='\n')
+    acc = ""
+    time_limit = time()+timeout
+    while true
+        if time() > time_limit
+            @warn "SOL read timeout"
+            return ""
+        end
+        data_str = String(LSP.nonblocking_read(s))
+        #println("SOL read string:",data_str)
+        if !isempty(data_str)
+            for ch in data_str
+                if ch == stop || ch == '\x06'
+                    return chomp(acc)
+                else
+                    acc=acc*ch
+                end
+            end
+        else
+            sleep(0.01)
+        end
+    end
+end
+
 
 function open(port = "COM5"; conf_dir = ".")
     s = LSP.open(port, 9600)
@@ -174,7 +198,7 @@ function get_motor(s, n)
     steps = bel2num(vec)
     ind = findfirst(x -> x==n, MOT_NUM)
     # if ind != nothing s.motors[ind] = steps end
-    if ind ==nothing
+    if ind == nothing
         println("Cant read motor, steps = ",steps," vec=",vec," n=",n)
     end
     return steps

@@ -117,6 +117,8 @@ function _apply_new_params!(oldp::Dict{Symbol,Any}, newp::Dict{Symbol,Any}, mana
             _set_param!(manager, :spec, :wl, Float64(v))
         elseif k == :slit
             _set_param!(manager, :spec, :slit, Float64(v))
+        elseif k == :gratting
+            _set_param!(manager, :spec, :gratting, Float64(v))
         elseif k == :acq_time || k == :time_s
             _set_param!(manager, :cam, :acq_time, _as_seconds(v))
         elseif k == :frames

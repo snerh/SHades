@@ -51,7 +51,7 @@ module ELL
 
         Log.printlog("ELL stale read: ", addr, comm, payload, " expected=", expected_addr, expected_comm)
       catch e
-        if isa(e, LSP.Timeout)
+        if isa(e, LSP.Timeout) || isa(e, TimeoutException)
           break
         end
         Log.printlog("ELL read error: ", sprint(showerror, e))
