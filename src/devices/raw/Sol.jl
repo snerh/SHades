@@ -43,7 +43,7 @@ end
 function from_file(file)
 	Log.printlog("Sol calibr reading from file ", file)
     mx = DF.readdlm(file)
-    Calibr.T(mx[1:end,1], Int64.(round.(mx[1:end,2])))
+    Calibr.T(mx[2:end,1], Int64.(round.(mx[2:end,2])),mx[1,2])
 end
 end
 
@@ -74,6 +74,30 @@ function readl(s,stop='\n')
             return chomp(acc)
         else
             acc=acc*ch
+        end
+    end
+end
+
+function readl2(s, timeout, stop='\n')
+    acc = ""
+    time_limit = time()+timeout
+    while true
+        if time() > time_limit
+            @warn "SOL read timeout"
+            return ""
+        end
+        data_str = String(LSP.nonblocking_read(s))
+        #println("SOL read string:",data_str)
+        if !isempty(data_str)
+            for ch in data_str
+                if ch == stop || ch == '\x06'
+                    return chomp(acc)
+                else
+                    acc=acc*ch
+                end
+            end
+        else
+            sleep(0.01)
         end
     end
 end
@@ -130,18 +154,8 @@ function wait2read_old(s,timeout = 20)
     end
 end
 
-function wait2read(s,timeout = 20)
-    start_time = time()
-    while bytesavailable(s) == 0
-        if (time() - start_time) > timeout
-            throw(TimeoutException("Прибор не ответил"))
-        end
-        # КРИТИЧЕСКИ ВАЖНО: отдаем управление планировщику Julia. 
-        # В этот момент другие приборы успеют выполниться!
-        sleep(0.01) 
-    end
-    LSP.set_read_timeout(s, 2) # 2 секунды таймаут уменно на чтение с порта.
-    return readl(s)
+function wait2read(s,timeout = 120)
+    return readl2(s, timeout)
 end
 
 function get_motor(s, n)
@@ -160,6 +174,9 @@ function get_motor(s, n)
     steps = bel2num(vec)
     ind = findfirst(x -> x==n, MOT_NUM)
     # if ind != nothing s.motors[ind] = steps end
+    if ind ==nothing
+        println("Cant read motor, steps = ",steps," vec=",vec," n=",n)
+    end
     return steps
   catch
     @warn "Sol get_motor error"
@@ -252,15 +269,15 @@ function set_wl_steps(s, steps)
 end
 
 function set_wl(s, wl)
-    tur_cal = s.mot_cals[2]
-    tur_pos = tur_cal.st2x(get_motor(s, MOT_NUM[2])) # номер текущей решетки
-    wl_cal = s.wl_cals[tur_pos]
+    gr_num = get_gratting(s)
+    println("Current grating nember: ", gr_num)
+    wl_cal = s.wl_cals[gr_num]
     set_wl_steps(s, wl_cal.x2st(wl))
 end
 function get_wl(s)
-    tur_cal = s.mot_cals[2]
-    tur_pos = tur_cal.st2x(get_motor(s, MOT_NUM[2])) # номер текущей решетки
-    wl_cal = s.wl_cals[tur_pos]
+    gr_num = get_gratting(s)
+    println("Current grating nember: ", gr_num)
+    wl_cal = s.wl_cals[gr_num]
     wl_cal.st2x(get_wl_steps(s))
 end
 function set_shutter(s, new_state)
@@ -275,10 +292,13 @@ function get_slit(s)
 end
 
 function set_gratting(s, g)
-    wl = get_wl(s)  # read actual wl
-    set_wl(s,0)     # move to 0 nm
-    set_pos(s, 2, g)# swap gratting
-    set_wl(s,wl)    # move back to wl
+    curr_grat = get_gratting(s)
+    if (curr_grat - g) > 0.9
+        wl = get_wl(s)  # read actual wl
+        set_wl(s,0)     # move to 0 nm
+        set_pos(s, 2, g)# swap gratting
+        set_wl(s,wl)    # move back to wl
+    end
 end
 
 function get_gratting(s)
@@ -296,7 +316,7 @@ function get_fun(s)
         return (wl_c,px)->px
     end
 
-    grooves = [1799.8524,599.4298,299.7137,1][gr]
+    grooves = [ 1799.8524, 599.4298, 299.7137, 1][gr]
     d = 10^6/grooves
     gamma0_rad = gamma0*π/180
 

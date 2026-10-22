@@ -188,7 +188,7 @@ function _make_device(
     )
 end
 
-function PowerWebDevice(; ip::AbstractString=DEFAULT_POWER_WEB_IP, timeout_s::Float64=2.0)
+function PowerWebDevice(; ip::AbstractString=DEFAULT_POWER_WEB_IP, timeout_s::Float64=5.0)
     state = PowerMeterState(0.0001)
 
     connect_device = () -> ip
@@ -225,7 +225,7 @@ function LaserDevice(
     id::AbstractString="",
     default_wl::Float64=550.0,
     default_interaction::AbstractString="SIG",
-    timeout_s::Float64=2.0,
+    timeout_s::Float64=5.0,
 )
     state = LaserState(default_wl, String(default_interaction))
 
@@ -257,7 +257,7 @@ function LaserDevice(
     return _make_device(connect_device, init_device, set_param, read_signal, abort_device, close_device; timeout_s=timeout_s)
 end
 
-function SpectrometerDevice(; port::AbstractString=DEFAULT_SOL_PORT, conf_dir::AbstractString=DEFAULT_SOL_CONF_DIR, timeout_s::Float64=2.0)
+function SpectrometerDevice(; port::AbstractString=DEFAULT_SOL_PORT, conf_dir::AbstractString=DEFAULT_SOL_CONF_DIR, timeout_s::Float64=150.0)
     state = SpecState(nothing, nothing, nothing, nothing)
 
     connect_device = () -> begin
@@ -412,9 +412,10 @@ function CameraDevice(
     set_param = (dev, name, value) -> begin
         if name == :acq_time
             state.acq_time_s = Float64(value)
-            PSI.set_params(dev, time=_sec_to_psi_time(state.acq_time_s))
+            PSI.set_params(dev, time=_sec_to_psi_time(state.acq_time_s), frames = state.frames)
         elseif name == :frames
             state.frames = max(Int(round(value)), 1)
+            PSI.set_params(dev, time=_sec_to_psi_time(state.acq_time_s), frames = state.frames)
         elseif name == :temp
             state.temp_c = Float64(value)
             PSI.set_temp(dev; temp=Int(round(state.temp_c)))
@@ -435,12 +436,12 @@ function CameraDevice(
                 error("PSI scan error: code $(param)")
             end
 
-            raw = Float64.(PSI.get_data(dev, frames=frames))
-            px = length(raw) ÷ frames
-            if px * frames != length(raw)
-                error("PSI data size mismatch: frames=$(frames), len=$(length(raw))")
+            raw = Float64.(PSI.get_data(dev, frames=state.frames))
+            px = length(raw) ÷ state.frames
+            if px * state.frames != length(raw)
+                error("PSI data size mismatch: frames=$(state.frames), len=$(length(raw))")
             end
-            frames_data = [raw[(i - 1) * px + 1:i * px] for i in 1:frames]
+            frames_data = [raw[(i - 1) * px + 1:i * px] for i in 1:state.frames]
             return _unmuon(frames_data)
         elseif name == :temp
             return PSI.get_temp(dev)
