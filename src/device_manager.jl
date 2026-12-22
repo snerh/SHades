@@ -465,7 +465,7 @@ end
 function call_with_timeout(f, timeout; cleanup_timeout=15.0)
     #t = @async try
     t = Threads.@spawn try
-        sleep(0.05)
+        sleep(0.001)
         f()
     catch ex
         ex

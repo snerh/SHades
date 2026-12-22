@@ -19,7 +19,7 @@ struct LaserPowerUpdate <: SystemEvent
 end
 
 const POWER_DEADBAND_FRACTION = 0.003
-const POWER_DEADBAND_MIN_RAD = deg2rad(0.001)
+const POWER_DEADBAND_MIN_RAD = deg2rad(0.002)
 
 function _should_retarget(old_ang::Real, new_ang::Real)
     old = abs(Float64(old_ang))

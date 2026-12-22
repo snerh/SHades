@@ -1,0 +1,47 @@
+(julia:42211): GLib-GObject-CRITICAL **: 20:13:05.100: g_object_set_is_valid_property: object class 'GtkPaned' has no property named 'shrink'
+
+(julia:42211): GLib-GObject-CRITICAL **: 20:13:05.100: g_object_set_is_valid_property: object class 'GtkBox' has no property named 'hshrink'
+
+(julia:42211): GLib-GObject-CRITICAL **: 20:13:05.109: g_object_set_is_valid_property: object class 'GtkBox' has no property named 'shrink'
+
+(julia:42211): GLib-GObject-CRITICAL **: 20:13:05.109: g_object_set_is_valid_property: object class 'GtkBox' has no property named 'shrink'
+Canvas_signal draw function
+
+** (julia:42211): WARNING **: 20:13:31.942: atk-bridge: get_device_events_reply: unknown signature
+Canvas_signal draw function
+FATAL ERROR: Gtk state corrupted by error thrown in a callback:
+ERROR: UIUpdate recievedAssertionError: 
+g_stack === nothing && !prevUIUpdate recieved
+
+Stacktrace:
+ [1] g_sigatom(f::Any)
+   @ Gtk.GLib ~/.julia/packages/Gtk/JDeJF/src/GLib/signals.jl:174
+ [2] gtk_main
+   @ ~/.julia/packages/Gtk/JDeJF/src/events.jl:1 [inlined]
+ [3] start_gtk_ui!(state::Main.SHades.State.AppState, ui_channel::Channel{Main.SHades.GtkUI.UICommand}, controller::Main.SHades.AppController.Controller; title::String)
+   @ Main.SHades.GtkUI ~/prog/SHades/src/view/gtk_ui.jl:816
+ [4] start_gtk_ui!
+   @ ~/prog/SHades/src/view/gtk_ui.jl:364 [inlined]
+ [5] start_gtk_ui!(runtime::Main.SHades.AppRuntime)
+   @ Main.SHades ~/prog/SHades/src/SHades.jl:204
+ [6] top-level scope
+   @ ~/prog/SHades/run_mock.jl:3
+
+ERROR: LoadError: AssertionError: g_stack === nothing && !prev
+Canvas_signal draw functionStacktrace:
+
+ [1] g_sigatom(f::Any)
+   @ Gtk.GLib ~/.julia/packages/Gtk/JDeJF/src/GLib/signals.jl:174
+ [2] gtk_main
+   @ ~/.julia/packages/Gtk/JDeJF/src/events.jl:1 [inlined]
+ [3] start_gtk_ui!(state::Main.SHades.State.AppState, ui_channel::Channel{Main.SHades.GtkUI.UICommand}, controller::Main.SHades.AppController.Controller; title::String)
+   @ Main.SHades.GtkUI ~/prog/SHades/src/view/gtk_ui.jl:816
+ Canvas_signal draw function
+[4] start_gtk_ui!
+   @ ~/prog/SHades/src/view/gtk_ui.jl:364 [inlined]
+ [5] start_gtk_ui!(runtime::Main.SHades.AppRuntime)
+   @ Main.SHades ~/prog/SHades/src/SHades.jl:204
+ [6] top-level scope
+   @ ~/prog/SHades/run_mock.jl:3
+in expression starting at /home/snerh/prog/SHades/run_mock.jl:3
+
