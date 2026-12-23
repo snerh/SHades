@@ -1,10 +1,9 @@
 module Power
 
 using ..DeviceManager
-include("devices/raw/Log.jl")
 
 export PowerCommand, StartStab, SetTargetPower, StopStab, ShutdownPower
-export power_loop, LaserPowerUpdate
+export power_loop, LaserPowerUpdate, PowerStabilizationChanged
 
 abstract type PowerCommand end
 struct StartStab <: PowerCommand end
@@ -18,6 +17,10 @@ struct LaserPowerUpdate <: SystemEvent
     power::Float64
 end
 
+struct PowerStabilizationChanged <: SystemEvent
+    active::Bool
+end
+
 const POWER_DEADBAND_FRACTION = 0.003
 const POWER_DEADBAND_MIN_RAD = deg2rad(0.002)
 
@@ -29,90 +32,100 @@ function _should_retarget(old_ang::Real, new_ang::Real)
     return diff > threshold
 end
 
-function _power_step!(event_ch, manager, target)
-    reply = Channel(1)
-    target_eff = target
-
-    put!(manager.devices[:pd], ReadSignal(:target_power, reply))
-    target_val = take!(reply)
-    if target_val isa Number
-        target_eff = Float64(target_val)
-    end
-
-    # get current power
-    put!(manager.devices[:pd], ReadSignal(:power, reply))
-    real_power = take!(reply)
-    real_power isa Number || error("Power signal is not numeric: $real_power")
-    real_power = Float64(real_power)
-    if real_power < 0
-        real_power = abs(real_power)
-        @warn "Measured power is negative! You have to go back in time and correct it!"
-    end
-    put!(event_ch, LaserPowerUpdate(real_power))
-
-    #get current angle
-    put!(manager.devices[:ell], ReadSignal(:ang_power, reply))
-    ang = take!(reply)
-    ang isa Number || error("ang_power signal is not numeric: $ang")
-    ang = Float64(ang)
-
-    frac0 = sin(ang * 2)^2
-    safe_power = max(real_power, eps(Float64))
-    frac = clamp(target_eff / safe_power * frac0, 0.0, 1.0)
-    new_ang = asin(sqrt(frac)) / 2
-
-    Log.printlog("Power step: ang = ", ang, "; safe_power = ",safe_power,"; new_ang = ",new_ang)
-
-    # rotate only when the change is large enough to matter
-    if _should_retarget(ang, new_ang)
-        put!(manager.devices[:ell], SetParameter(:ang_power, new_ang, reply))
-        take!(reply)
-    end
-    return nothing
+function _valid_power(value)
+    return value isa Real && isfinite(value) && value >= 0
 end
 
-function _power_worker(event_ch, manager, running, target, shutdown; period_s=0.02)
-    while !shutdown[]
-        if running[]
-            try
-                _power_step!(event_ch, manager, target[])
-            catch ex
-                put!(event_ch, DeviceError("Power loop failed: $(sprint(showerror, ex))"))
-            end
-        end
-        sleep(period_s)
+function _power_step!(event_ch, manager; cancelled=Returns(false))
+    target = request_device!(manager, :pd, reply -> ReadSignal(:target_power, reply, :power); cancelled)
+    cancelled() && return nothing
+    _valid_power(target) || error("Invalid target power: $target")
+
+    power = request_device!(manager, :pd, reply -> ReadSignal(:power, reply, :power); cancelled)
+    cancelled() && return nothing
+    _valid_power(power) && power > 0 || error("Invalid measured power: $power")
+    put!(event_ch, LaserPowerUpdate(Float64(power)))
+
+    angle = request_device!(manager, :ell, reply -> ReadSignal(:ang_power, reply, :power); cancelled)
+    cancelled() && return nothing
+    angle isa Real && isfinite(angle) || error("Invalid power-control angle: $angle")
+    transmission = sin(2 * angle)^2
+    new_angle = asin(sqrt(clamp((target * transmission) / power, 0.0, 1.0))) / 2
+
+    if _should_retarget(angle, new_angle) && !cancelled()
+        result = request_device!(
+            manager, :ell,
+            reply -> SetParameter(:ang_power, new_angle, reply, cancelled, :power);
+            cancelled,
+        )
+        cancelled() && return nothing
+        result === :ok || error("Could not set power-control angle: $result")
     end
     return nothing
 end
 
 function power_loop(cmd_ch, event_ch, manager)
-    running = Ref(false)
-    target = Ref(1.0)
-    shutdown = Ref(false)
-    worker = @async _power_worker(event_ch, manager, running, target, shutdown)
+    active = Ref(false)
+    generation = Ref(0)
+    finished = Ref(false)
+    target_update = Ref{Union{Nothing,Float64}}(nothing)
+    worker = @async begin
+        while !finished[]
+            target = target_update[]
+            if target !== nothing || active[]
+                target_update[] = nothing
+                current = generation[]
+                cancelled = () -> finished[] || !isopen(cmd_ch) ||
+                    (target === nothing && (!active[] || generation[] != current))
+                try
+                    if target === nothing
+                        _power_step!(event_ch, manager; cancelled)
+                    else
+                        result = request_device!(
+                            manager, :pd,
+                            reply -> SetParameter(:target_power, target, reply, cancelled, :power);
+                            cancelled,
+                        )
+                        cancelled() || result === :ok || error("Could not set target power: $result")
+                    end
+                catch ex
+                    if !cancelled()
+                        active[] = false
+                        put!(event_ch, DeviceError("Power loop failed: $(sprint(showerror, ex))", :power))
+                    end
+                end
+            end
+            sleep(0.02)
+        end
+    end
 
     try
-        while true
-            cmd = try
-                take!(cmd_ch)
-            catch ex
-                ex isa InvalidStateException ? break : rethrow(ex)
-            end
-            if cmd isa StartStab
-                running[] = true
+        for cmd in cmd_ch
+            isopen(cmd_ch) || break
+            if cmd isa StartStab && !active[]
+                active[] = true
+                put!(event_ch, PowerStabilizationChanged(true))
             elseif cmd isa StopStab
-                running[] = false
+                generation[] += 1
+                active[] = false
+                put!(event_ch, PowerStabilizationChanged(false))
             elseif cmd isa SetTargetPower
-                target[] = cmd.val
+                if _valid_power(cmd.val)
+                    target_update[] = cmd.val
+                else
+                    put!(event_ch, DeviceError("Invalid target power: $(cmd.val)", :power))
+                end
             elseif cmd isa ShutdownPower
-                running[] = false
                 break
             end
         end
     finally
-        shutdown[] = true
-        wait(worker)
-        close(event_ch)
+        finished[] = true
+        try
+            wait(worker)
+        finally
+            close(event_ch)
+        end
     end
 end
 

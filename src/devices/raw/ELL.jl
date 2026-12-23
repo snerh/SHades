@@ -29,7 +29,7 @@ module ELL
         start_time = time()
         while bytesavailable(s) == 0
             if (time() - start_time) > timeout
-                throw(TimeoutException("Прибор не ответил"))
+                throw(LSP.Timeout())
             end
             # КРИТИЧЕСКИ ВАЖНО: отдаем управление планировщику Julia. 
             # В этот момент другие приборы успеют выполниться!
@@ -51,7 +51,7 @@ module ELL
 
         Log.printlog("ELL stale read: ", addr, comm, payload, " expected=", expected_addr, expected_comm)
       catch e
-        if isa(e, LSP.Timeout) || isa(e,TimeoutException)
+        if isa(e, LSP.Timeout)
           break
         end
         Log.printlog("ELL read error: ", sprint(showerror, e))
@@ -156,12 +156,13 @@ module ELL
     return ang
   end
 
-  function wait_ready(h::ELLHandle, add)
+  function wait_ready(h::ELLHandle, add; timeout=120.0)
+    started = time_ns()
     while true
-      (a,c,r) = ELL.gs(h, add)
-
-      a == add && toInt64(r) == 0 && break
-
+      remaining = timeout - (time_ns() - started) / 1e9
+      remaining > 0 || error("ELL drive $add did not become ready")
+      a, _, status = resp(h, add, "gs"; timeout=min(remaining, 15.0))
+      a == add && toInt64(status) == 0 && return nothing
       sleep(0.02)
     end
   end

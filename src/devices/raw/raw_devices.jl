@@ -280,8 +280,8 @@ function SpectrometerDevice(; port::AbstractString=DEFAULT_SOL_PORT, conf_dir::A
             Sol.set_slit(dev, v)
         elseif name == :shutter
             is_open = Bool(value)
-            state.shutter = is_open
             Sol.set_shutter(dev, is_open ? 1 : 0)
+            state.shutter = is_open
         elseif name == :gratting
             num = Int8(value)
             state.gratting = num
@@ -316,20 +316,20 @@ function EllDevice(; port::AbstractString=DEFAULT_ELL_PORT, preset_path::Abstrac
     function _apply_home(dev, addr::Int, home_deg::Float64)
         ELL.set_offset(dev, addr, deg2rad(home_deg))
         ELL.home(dev, addr)
-        ELL.wait_ready(dev,addr)
+        ELL.wait_ready(dev, addr; timeout=timeout_s)
         return nothing
     end
 
     function _move_and_wait!(dev, addr::Int, ang::Float64)
         ELL.ma(dev, addr, ang)
-        ELL.wait_ready(dev, addr)
+        ELL.wait_ready(dev, addr; timeout=timeout_s)
         return nothing
     end
 
     function _wait_ready_only(dev)
-        ELL.wait_ready(dev, preset.power_addr)
-        ELL.wait_ready(dev, preset.polarizer_addr)
-        ELL.wait_ready(dev, preset.analyzer_addr)
+        ELL.wait_ready(dev, preset.power_addr; timeout=timeout_s)
+        ELL.wait_ready(dev, preset.polarizer_addr; timeout=timeout_s)
+        ELL.wait_ready(dev, preset.analyzer_addr; timeout=timeout_s)
         return nothing
     end
 

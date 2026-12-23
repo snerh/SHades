@@ -56,6 +56,8 @@ mutable struct AppRuntime
     ui_events::Channel{SystemEvent}
     ui_cmd::Channel{UICommand}
     tasks::Vector{Task}
+    service_tasks::Tuple{Task,Task}
+    shutdown_task::Union{Nothing,Task}
 end
 
 function _start_runtime(devices::Vector{RawDevice}, device_hub::DeviceHub)
@@ -77,6 +79,8 @@ function _start_runtime(devices::Vector{RawDevice}, device_hub::DeviceHub)
     end
     Log.printlog("Start_runtime: name_by_channel = ",name_by_channel)
 
+    driver_timeouts = Dict(dev.device_cmd => 5 * dev.t + 15 for dev in devices)
+    device_hub = DeviceHub(device_hub.devices, Dict(name => driver_timeouts[ch] for (name, ch) in device_hub.devices))
     device_tasks = [@async device_loop(dev, get(name_by_channel, dev.device_cmd, :device)) for dev in devices]
     t_measure = @async measurement_loop(meas_cmd, meas_events, device_hub)
     t_power = @async power_loop(power_cmd, power_events, device_hub)
@@ -109,6 +113,7 @@ function _start_runtime(devices::Vector{RawDevice}, device_hub::DeviceHub)
                 @warn "Reducer failed on event" event_type=string(typeof(ev)) exception=(ex, catch_backtrace())
             end
         end
+        close(ui_cmd)
     end
 
     tasks = Task[]
@@ -116,7 +121,8 @@ function _start_runtime(devices::Vector{RawDevice}, device_hub::DeviceHub)
     append!(tasks, Task[t_measure, t_power, t_fwd_meas, t_fwd_power])
     append!(tasks, t_fwd_dev)
     append!(tasks, Task[t_fwd_ui, t_bus_closer, t_reducer])
-    return AppRuntime(state, devices, device_hub, meas_cmd, power_cmd, ui_events, ui_cmd, tasks)
+    return AppRuntime(state, devices, device_hub, meas_cmd, power_cmd, ui_events, ui_cmd, tasks,
+                      (t_measure, t_power), nothing)
 end
 
 function run()
@@ -143,52 +149,50 @@ function forward(src, dst)
     end
 end
 
-function _put_if_open!(ch, cmd)
-    if isopen(ch)
-        try
-            put!(ch, cmd)
-        catch ex
-            ex isa InvalidStateException || rethrow(ex)
-        end
-    end
-    return nothing
-end
-
 function _close_if_open!(ch)
     isopen(ch) && close(ch)
     return nothing
 end
 
 function _notify_ui!(ui_cmd::Channel{UICommand}, cmd::UICommand)
-    isopen(ui_cmd) || return nothing
-
-    # Coalesce repaint signals so reducer never blocks.
-    if !isready(ui_cmd)
-        try
+    lock(ui_cmd) do
+        isopen(ui_cmd) || return nothing
+        if !isready(ui_cmd)
             put!(ui_cmd, cmd)
-        catch ex
-            ex isa InvalidStateException || rethrow(ex)
+        elseif cmd isa PlotUpdate
+            take!(ui_cmd)
+            put!(ui_cmd, cmd)
         end
     end
     return nothing
 end
 
-function stop!(runtime::AppRuntime; timeout_s::Float64=2.0)
-    _put_if_open!(runtime.meas_cmd, ShutdownMeasurement())
-    _put_if_open!(runtime.power_cmd, ShutdownPower())
-    for dev in runtime.devices
-        _put_if_open!(dev.device_cmd, ShutdownDevice())
+function stop!(runtime::AppRuntime; timeout_s::Real=2.0)
+    isfinite(timeout_s) && timeout_s >= 0 || throw(ArgumentError("Invalid shutdown timeout"))
+    if runtime.shutdown_task === nothing
+        _close_if_open!(runtime.meas_cmd)
+        _close_if_open!(runtime.power_cmd)
+        _close_if_open!(runtime.ui_events)
+        runtime.shutdown_task = @async begin
+            try
+                for task in runtime.service_tasks
+                    try
+                        wait(task)
+                    catch ex
+                        @warn "Application service failed during shutdown" exception=(ex, catch_backtrace())
+                    end
+                end
+            finally
+                for dev in runtime.devices
+                    _close_if_open!(dev.device_cmd)
+                end
+            end
+        end
     end
 
-    _close_if_open!(runtime.meas_cmd)
-    _close_if_open!(runtime.power_cmd)
-    _close_if_open!(runtime.ui_events)
-    for dev in runtime.devices
-        _close_if_open!(dev.device_cmd)
-    end
-
-    for t in runtime.tasks
-        timedwait(() -> istaskdone(t), timeout_s)
+    status = timedwait(() -> all(istaskdone, runtime.tasks), timeout_s)
+    if status != :ok
+        @warn "Application shutdown is still waiting for tasks" pending=count(t -> !istaskdone(t), runtime.tasks)
     end
     return runtime.state
 end
@@ -201,25 +205,26 @@ stop_measurement!(runtime::AppRuntime) = put!(runtime.meas_cmd, StopMeasurement(
 #stop_power_stabilization!(runtime::AppRuntime) = put!(runtime.power_cmd, StopStab())
 #set_target_power!(runtime::AppRuntime, value::Real) = put!(runtime.power_cmd, SetTargetPower(Float64(value)))
 
-start_gtk_ui!(runtime::AppRuntime; config_path::AbstractString="preset.json", title::AbstractString="SHades2.1") =
-    GtkUI.start_gtk_ui!(
-        runtime.state,
-        runtime.ui_cmd,
-        AppController.Controller(
-            runtime.ui_events,
-            runtime.meas_cmd,
-            runtime.power_cmd,
-            runtime.device_hub,
-            dir -> DatasetIO.import_dir(dir, Measurement.new_point),
-            () -> Persistence.load_presets(config_path),
-            presets -> Persistence.save_presets(config_path, presets),
-            (params, output_dir) -> StartMeasurement(params, output_dir),
-            () -> StopMeasurement(),
-            params -> UpdateMeasurementParams(params),
-            () -> StartStab(),
-            () -> StopStab(),
-        );
-        title=title,
+function start_gtk_ui!(runtime::AppRuntime; config_path::AbstractString="preset.json", title::AbstractString="SHades2.1")
+    controller = AppController.Controller(
+        runtime.ui_events,
+        runtime.meas_cmd,
+        runtime.power_cmd,
+        runtime.device_hub,
+        dir -> DatasetIO.import_dir(dir, Measurement.new_point),
+        () -> Persistence.load_presets(config_path),
+        presets -> Persistence.save_presets(config_path, presets),
+        (params, output_dir) -> StartMeasurement(params, output_dir),
+        () -> StopMeasurement(),
+        params -> UpdateMeasurementParams(params),
+        () -> StartStab(),
+        () -> StopStab(),
     )
+    try
+        return GtkUI.start_gtk_ui!(runtime.state, runtime.ui_cmd, controller; title)
+    finally
+        stop!(runtime)
+    end
+end
 
 end

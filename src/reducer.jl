@@ -4,9 +4,8 @@ using ..State
 using ..Measurement
 using ..Power
 using ..DeviceManager
-using ..AppEvents: SyncRawParams, SetDeviceLifecycle, DirectoryLoaded
+using ..AppEvents: SyncRawParams, SetDeviceLifecycle, DirectoryLoaded, UIUpdate, PlotUpdate
 using ..AppLogic: sync_raw_params!
-using ..GtkUI: UIUpdate, PlotUpdate, UICommand
 
 export reduce!
 
@@ -42,7 +41,10 @@ function reduce!(state::AppState, ev)
     elseif ev isa MeasurementStep
         #print("Event measurement step")
         point_copy = copy(ev.point)
-        existing_idx = ev.file_path === nothing ? nothing : findfirst(p -> get(p, :__file_path, nothing) == ev.file_path, state.measurement.points)
+        existing_idx = ev.file_path === nothing ? nothing : findfirst(state.measurement.points) do p
+            path = get(p, :__file_path, nothing)
+            path isa AbstractString && abspath(path) == ev.file_path
+        end
         if existing_idx === nothing
             #print("New point. Push it to state")
             push!(state.measurement.points, point_copy)
@@ -70,6 +72,10 @@ function reduce!(state::AppState, ev)
         #state.measurement.current_spectrum = nothing
         empty!(state.measurement.current_cam_df)
         state.measurement.last_saved_file = nothing
+        return PlotUpdate()
+
+    elseif ev isa PowerStabilizationChanged
+        state.power_state = ev.active ? State.Stabilizing : State.Off
 
     elseif ev isa LaserPowerUpdate
         state.devices.current_power = ev.power
@@ -83,7 +89,7 @@ function reduce!(state::AppState, ev)
         state.devices.status = ev.message
 
     elseif ev isa DeviceError
-        if _is_power_device_error(ev.message)
+        if ev.source === :power || _is_power_device_error(ev.message)
             state.power_state = State.ErrorPower
         else
             state.measurement_state = State.Error

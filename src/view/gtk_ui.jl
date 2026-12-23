@@ -3,6 +3,7 @@ module GtkUI
 import Gtk
 
 using ..State
+using ..AppEvents: UIUpdate, PlotUpdate, UICommand
 using ..AppLogic: is_measurement_active, is_focus_mode, signal_points, raw_points
 using ..AppController: Controller, load_presets!, append_preset!, delete_preset_at!, build_preset, dispatch_raw_params!, validation_errors, publish_focus_params!, refresh_lifecycle!, connect_devices!, init_devices!, disconnect_devices!, toggle_power_stabilization!, select_output_dir!, start_scan!, start_focus!, stop_measurement!
 using ..Processing: save_plot_dat, save_plot_png
@@ -16,14 +17,6 @@ const _GTK_CSS_PRIORITY_APPLICATION = Cuint(800)
 mutable struct AxisEntry
     name::Symbol
     widget::Any
-end
-
-abstract type UICommand end
-
-struct UIUpdate <: UICommand
-end
-
-struct PlotUpdate <: UICommand
 end
 
 mutable struct GtkApp
@@ -326,7 +319,7 @@ function render!(ui::GtkApp, state::AppState)
     points = length(state.measurement.points)
     Gtk.set_gtk_property!(ui.status_label, :label, "measurement: $(state.measurement_state)")
     Gtk.set_gtk_property!(ui.device_label, :label, state.devices.status)
-    Gtk.set_gtk_property!(ui.power_label, :label, "power: $(round(state.devices.current_power; digits=4))")
+    Gtk.set_gtk_property!(ui.power_label, :label, "power: $(round(state.devices.current_power; digits=4)) ($(state.power_state))")
     Gtk.set_gtk_property!(ui.points_label, :label, "points: $(points)")
     file_lbl = state.measurement.last_saved_file === nothing ? "saved: -" : "saved: $(basename(state.measurement.last_saved_file))"
     Gtk.set_gtk_property!(ui.file_label, :label, file_lbl)
@@ -699,7 +692,6 @@ function start_gtk_ui!(
     end
 
     Gtk.signal_connect(disconnect_btn, "clicked") do _
-        put!(controller.power_cmd, controller.mk_stop_power())
         disconnect_devices!(controller)
         return nothing
     end
@@ -778,8 +770,6 @@ function start_gtk_ui!(
 
     Gtk.signal_connect(win, "destroy") do _
         refresh_alive[] = false
-        Gtk.GAccessor.active(power_btn) && Gtk.set_gtk_property!(power_btn, :active, false)
-        disconnect_devices!(controller)
         Gtk.gtk_main_running[] && Gtk.gtk_quit()
         return nothing
     end
@@ -796,9 +786,12 @@ function start_gtk_ui!(
                 Gtk.gtk_main_running[] || continue;
                 _on_mainloop(() -> render!(ui, deepcopy(state)))
             elseif _ui_cmd isa PlotUpdate
-                println("PlotUpdate recieved")
-                _on_mainloop(() -> (Gtk.draw(canvas_signal);
-                    Gtk.draw(canvas_raw)))
+                Gtk.gtk_main_running[] || continue
+                _on_mainloop() do
+                    render!(ui, state)
+                    Gtk.draw(canvas_signal)
+                    Gtk.draw(canvas_raw)
+                end
             end
         end
     end

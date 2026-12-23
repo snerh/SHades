@@ -44,9 +44,7 @@ struct MeasurementStopped <: SystemEvent end
 
 mutable struct MeasurementContext
     oldp::Dict{Symbol,Any}
-    back::Union{Nothing,Vector{Float64}}
-    wls::Vector{Float64}
-    sigs::Vector{Float64}
+    back::Vector{Float64}
 end
 
 function _stop_running!(running_task, stop_requested)
@@ -58,17 +56,15 @@ function _stop_running!(running_task, stop_requested)
 end
 
 function _set_param!(manager, dev::Symbol, name::Symbol, value)
-    reply = Channel(1)
-    put!(manager.devices[dev], SetParameter(name, value, reply))
-    resp = take!(reply)
-    resp == :ok || throw(ErrorException("SetParameter failed: device=$(dev), name=$(name), resp=$(resp)"))
+    result = request_device!(manager, dev, reply -> SetParameter(name, value, reply))
+    result === :ok || error("SetParameter failed: device=$dev, name=$name, response=$result")
     return nothing
 end
 
 function _read_signal(manager, dev::Symbol, name::Symbol)
-    reply = Channel(1)
-    put!(manager.devices[dev], ReadSignal(name, reply))
-    return take!(reply)
+    result = request_device!(manager, dev, reply -> ReadSignal(name, reply))
+    result isa Symbol && error("ReadSignal failed: device=$dev, name=$name, response=$result")
+    return result
 end
 
 function _hub_ready(manager)::Bool
@@ -103,10 +99,11 @@ _frames(p::Dict{Symbol,Any}) = Int(round(Float64(get(p, :frames, 1))))
 #    return p
 #end
 
-function _apply_new_params!(oldp::Dict{Symbol,Any}, newp::Dict{Symbol,Any}, manager)
+function _apply_new_params!(oldp::Dict{Symbol,Any}, newp::Dict{Symbol,Any}, manager, stop_requested)
     Log.printlog("====================================")
     Log.printlog("Apply new parameters: ",newp)
     for (k, v) in newp
+        stop_requested[] && break
         Log.printlog("Setting ",k," to val ",v)
         if get(oldp, k, :__none__) == v
             continue
@@ -141,18 +138,21 @@ function _acquire_with_back(manager, p::Dict{Symbol,Any}, back::Union{Nothing,Ve
     _set_param!(manager, :cam, :acq_time, _as_seconds(get(p, :acq_time, get(p, :time_s, 0.1))))
     _set_param!(manager, :cam, :frames, _frames(p))
     data = _to_float_vector(_read_signal(manager, :cam, :spectrum))
-    if back === nothing || length(back) != length(data)
-        return data
-    end
+    back === nothing && return data
+    length(back) == length(data) || error("Background and camera spectrum have different lengths")
     return data .- back
 end
 
 function _capture_background!(manager, p::Dict{Symbol,Any})
-    _set_param!(manager, :spec, :shutter, false)
-    #sleep(0.1)
-    back = _acquire_with_back(manager, p, nothing)
-    _set_param!(manager, :spec, :shutter, true)
-    return back
+    previous = _read_signal(manager, :spec, :shutter)
+    # Older devices may report no cached position before the first measurement.
+    restore_to = previous isa Bool ? previous : true
+    try
+        _set_param!(manager, :spec, :shutter, false)
+        return _acquire_with_back(manager, p, nothing)
+    finally
+        _set_param!(manager, :spec, :shutter, restore_to)
+    end
 end
 
 function _walk_axes_measurement!(
@@ -182,7 +182,7 @@ function _walk_axes_measurement!(
         end
         return :continue
     elseif ax isa RangeAxis
-        for el in collect(ax.range)
+        for el in ax.range
             stop_requested[] && return :stop
             p[name] = el
             chunk = "$(name)_$(_fname_atom(el))_"
@@ -232,19 +232,27 @@ function _first_point(scan_axes::ScanAxisSet)
     return something(firstp[], Dict{Symbol,Any}())
 end
 
-function _measurement_start!(manager, scan_axes::ScanAxisSet)
+function _scan_center(point)
+    center = get(point, :sol_wl, nothing)
+    center isa Real && isfinite(center) || error("A finite sol_wl is required for wavelength calibration")
+    return center
+end
+
+function _measurement_start!(manager, scan_axes::ScanAxisSet, stop_requested)
+    stop_requested[] && return nothing
     first_point = _first_point(scan_axes)
-    #_normalize_params!(first_point)
+    _scan_center(first_point)
 
     if has_axis(scan_axes, :power)
         _set_param!(manager, :pd, :target_power, 0.0001)
     end
 
-    oldp = _apply_new_params!(Dict{Symbol,Any}(), first_point, manager)
+    oldp = _apply_new_params!(Dict{Symbol,Any}(), first_point, manager, stop_requested)
+    stop_requested[] && return nothing
     back = _capture_background!(manager, first_point)
     #sleep(0.1)
 
-    return MeasurementContext(oldp, back, Float64[], Float64[])
+    return MeasurementContext(oldp, back)
 end
 
 function _point_wl(p::Dict{Symbol,Any}, fallback::Int)
@@ -273,47 +281,24 @@ function _measurement_step!(
     point::Dict{Symbol,Any},
     step_index::Int;
     output_dir::Union{Nothing,String}=nothing,
-    stem::String="point"
+    stem::String="point",
+    stop_requested=Ref(false),
 )
-    p = copy(point)
-    #_normalize_params!(p)
-    ctx.oldp = _apply_new_params!(ctx.oldp, p, manager)
-    Log.printlog("Parameters have been applied, constructing filename")
-    file_path = output_dir === nothing ? nothing : joinpath(output_dir, "$(stem).dat")
-    reused = false
-    Log.printlog("Filename = ", file_path)
+    #p = copy(point) раньше здесь была копия, надо проверить, не ломает ли это что-то
+    stop_requested[] && return :stop
+    center = _scan_center(point)
+    ctx.oldp = _apply_new_params!(ctx.oldp, point, manager, stop_requested)
+    stop_requested[] && return :stop
+    file_path = output_dir === nothing ? nothing : abspath(output_dir, "$(stem).dat")
 
-    # read calibration function from Spectrometer or from Context
-    if ctx.oldp[:sol_wl] == p[:sol_wl] && haskey(ctx.oldp,:calibr_fun)
-        Log.printlog("Reading function from context")
-        calibr_fun = ctx.oldp[:calibr_fun]
-    else
-        Log.printlog("Reading function from device")        
-        calibr_fun= try
-            _read_signal(manager, :spec, :calibr_fun)
-        catch
-            (x,y)->y
-        end
-        Log.printlog("Result: ",calibr_fun)
-        Log.printlog("calibr_fun(p[:sol_wl],2): ",calibr_fun(p[:sol_wl],2))
-        p[:calibr_fun] = calibr_fun
-    end
-    Log.printlog(":calibr_fun for 1025 pixel = ",calibr_fun(p[:sol_wl],1025))
-
-    if file_path !== nothing && isfile(file_path)
-        (p, df) = DatasetIO.load_raw_file(file_path)
-        reused = true
-    else
-        #delay_s = Float64(get(p, :delay_s, 1.5))
-        #delay_s > 0 && sleep(delay_s)
-        data = _acquire_with_back(manager, p, ctx.back) #№№№№№№№№№№№№№№№№№№№№ Не готово!!!!
-        Log.printlog("Data acquired: ",data)
-        cam_wl = map(x-> calibr_fun(p[:sol_wl], x),range(1,length(data)))
-        Log.printlog("WL list calculated: ",cam_wl)
-        df = DF.DataFrame(cam_wl=cam_wl,cam_int=data)
-        #Log.printlog("Full dataframe: ",df)
-
-    end
+    calibrate = _read_signal(manager, :spec, :calibr_fun)
+    stop_requested[] && return :stop
+    calibrate isa Function || error("Spectrometer did not return a calibration function")
+    data = _acquire_with_back(manager, point, ctx.back)
+    stop_requested[] && return :stop
+    wavelengths = [calibrate(center, pixel) for pixel in eachindex(data)]
+    all(isfinite, wavelengths) || error("Spectrometer returned non-finite wavelengths")
+    df = DF.DataFrame(cam_wl=wavelengths, cam_int=data)
 
     real_power = try
         Float64(_read_signal(manager, :pd, :power))
@@ -321,40 +306,27 @@ function _measurement_step!(
         NaN
     end
 
-    point_payload = new_point(p, df)
-    point_payload[:real_power] = real_power   
-    file_path !== nothing && (point_payload[:__file_path] = file_path)
-    #sig = point_payload[:sig]
-    #wl = point_payload[:wl]
-
-    if !reused && file_path !== nothing
+    stop_requested[] && return :stop
+    point_payload = new_point(point, df)
+    point_payload[:real_power] = real_power
+    if file_path !== nothing
+        point_payload[:__file_path] = file_path
         DatasetIO.save_raw_file(file_path, point_payload, df)
     end
 
-    #push!(ctx.wls, wl)
-    #push!(ctx.sigs, sig)
-    #print("Put event to event_ch")
-    put!(
-        event_ch,
-        MeasurementStep(
-            step_index,
-            point_payload,
-            copy(df),
-            #Spectrum(copy(ctx.wls), copy(ctx.sigs)),
-            file_path,
-            reused,
-        )
-    )
-    #print("Event to event_ch have been put")
-
-    return nothing
+    put!(event_ch, MeasurementStep(step_index, point_payload, df, file_path, false))
+    return :continue
 end
 
 function _run_measurement!(event_ch, manager, scan_axes::ScanAxisSet, output_dir::Union{Nothing,String}, stop_requested, live_params)
-    ctx = _measurement_start!(manager, scan_axes)
     step_index = Ref(0)
     output_dir !== nothing && mkpath(output_dir)
     put!(event_ch, MeasurementStarted(output_dir))
+    ctx = _measurement_start!(manager, scan_axes, stop_requested)
+    if ctx === nothing
+        put!(event_ch, MeasurementStopped())
+        return nothing
+    end
 
     body = function (p::Dict{Symbol,Any}, stem::String)
         stop_requested[] && return :stop
@@ -364,12 +336,11 @@ function _run_measurement!(event_ch, manager, scan_axes::ScanAxisSet, output_dir
         if !isempty(lp)
             merge!(p_eff, lp)
         end
-        _measurement_step!(event_ch, manager, ctx, p_eff, step_index[]; output_dir=output_dir, stem=stem)
-        return :continue
+        return _measurement_step!(event_ch, manager, ctx, p_eff, step_index[]; output_dir, stem, stop_requested)
     end
 
     res = _walk_axes_measurement!(scan_axes.axes, 1, body, stop_requested)
-    if res == :stop
+    if res == :stop || stop_requested[]
         put!(event_ch, MeasurementStopped())
     else
         put!(event_ch, MeasurementDone())
@@ -383,13 +354,14 @@ function measurement_loop(cmd_ch, event_ch, manager)
     live_params = Ref(Dict{Symbol,Any}())
 
     try
-        while true
+        while isopen(cmd_ch)
             cmd = try
                 take!(cmd_ch)
             catch ex
                 ex isa InvalidStateException ? break : rethrow(ex)
             end
 
+            isopen(cmd_ch) || break
             if cmd isa StartMeasurement
                 _stop_running!(running_task, stop_requested)
                 stop_requested = Ref(false)
@@ -398,6 +370,7 @@ function measurement_loop(cmd_ch, event_ch, manager)
                     put!(event_ch, DeviceError("Devices are not initialized. Run Connect/Init first."))
                     continue
                 end
+                isopen(cmd_ch) || break
                 running_task = @async begin
                     try
                         _run_measurement!(event_ch, manager, cmd.params, cmd.output_dir, stop_requested, live_params)
@@ -416,7 +389,11 @@ function measurement_loop(cmd_ch, event_ch, manager)
             end
         end
     finally
-        close(event_ch)
+        try
+            _stop_running!(running_task, stop_requested)
+        finally
+            close(event_ch)
+        end
     end
 end
 
