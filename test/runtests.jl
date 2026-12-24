@@ -31,7 +31,7 @@ using .SHadesLite.Persistence: PresetSpec, ensure_required_params, load_presets,
 using .SHadesLite.State
 using .SHadesLite.TimeUtils: parse_duration_seconds, try_parse_duration_seconds
 using .SHadesLite.Reducer: reduce!
-using .SHadesLite.Power: _should_retarget, _power_step!, LaserPowerUpdate,
+using .SHadesLite.Power: SetTargetPower, ShutdownPower, LaserPowerUpdate,
     PowerCommand, PowerStabilizationChanged, StartStab, StopStab, power_loop
 using .SHadesLite.Measurement: MeasurementContext, _measurement_step!, _capture_background!
 using .SHadesLite.DeviceManager: _request!
@@ -325,68 +325,6 @@ end
     @test state.power_state == State.ErrorPower
 end
 
-@testset "Power loop deadband" begin
-    @test !_should_retarget(0.2, 0.2001)
-    @test _should_retarget(0.2, 0.207)
-    @test !_should_retarget(0.0, deg2rad(0.001))
-    @test _should_retarget(0.0, deg2rad(0.005))
-    @test _should_retarget(0.0, deg2rad(0.02))
-
-    pd_ch = Channel{Any}(16)
-    ell_ch = Channel{Any}(16)
-    moved = Ref(false)
-    measured = Ref(1000.0)
-    response = Ref(:ok)
-
-    pd_task = @async begin
-        for cmd in pd_ch
-            if cmd isa ReadSignal
-                if cmd.name == :target_power
-                    put!(cmd.reply, 1000.0)
-                elseif cmd.name == :power
-                    put!(cmd.reply, measured[])
-                else
-                    put!(cmd.reply, 0.0)
-                end
-            end
-        end
-    end
-
-    ell_task = @async begin
-        for cmd in ell_ch
-            if cmd isa ReadSignal && cmd.name == :ang_power
-                put!(cmd.reply, 0.2)
-            elseif cmd isa SetParameter && cmd.name == :ang_power
-                moved[] = true
-                put!(cmd.reply, response[])
-            end
-        end
-    end
-
-    manager = (devices=Dict(:pd => pd_ch, :ell => ell_ch),)
-    event_ch = Channel{Any}(16)
-    _power_step!(event_ch, manager)
-    @test take!(event_ch) isa LaserPowerUpdate
-    @test !moved[]
-
-    for invalid in (0.0, -0.5, NaN, Inf)
-        measured[] = invalid
-        @test_throws ErrorException _power_step!(event_ch, manager)
-    end
-    @test !isready(event_ch)
-    @test !moved[]
-
-    measured[] = 1.0
-    response[] = :error
-    @test_throws ErrorException _power_step!(event_ch, manager)
-    @test moved[]
-
-    close(pd_ch)
-    close(ell_ch)
-    wait(pd_task)
-    wait(ell_task)
-end
-
 @testset "Preset persistence and dataset IO" begin
     mktempdir() do d
         preset_path = joinpath(d, "presets.jsonl")
@@ -504,32 +442,58 @@ end
     end
 end
 
-@testset "Power stop cancels in-progress step" begin
+@testset "Power commands are delegated to ESP32" begin
     pd = Channel{DeviceCommand}(8)
     ell = Channel{DeviceCommand}(8)
     hub = DeviceHub(Dict(:pd => pd, :ell => ell))
     commands = Channel{PowerCommand}(8)
-    events = Channel{Any}(8)
+    events = Channel{Any}(16)
     task = @async power_loop(commands, events, hub)
     try
-        put!(commands, StartStab())
-        @test take!(events).active
+        put!(commands, SetTargetPower(2.0))
         target = take!(pd)
-        @test target.name == :target_power
-        put!(target.reply, 1.0)
-        power = take!(pd)
-        @test power.name == :power
+        @test target isa SetParameter
+        @test (target.name, target.value) == (:target_power, 2.0)
+        put!(target.reply, :ok)
+
+        put!(commands, StartStab())
+        start = take!(pd)
+        @test (start.name, start.value) == (:stabilization, true)
+        @test !isready(events) # no success event before acknowledgement
+        put!(start.reply, :ok)
+        @test take!(events).active
+        @test !isready(pd)
+        @test !isready(ell)
 
         put!(commands, StopStab())
-        stopped = take!(events)
-        @test stopped isa PowerStabilizationChanged && !stopped.active
-        lock(power.reply) do
-            isopen(power.reply) && put!(power.reply, 0.1)
+        stop = take!(pd)
+        @test (stop.name, stop.value) == (:stabilization, false)
+        put!(stop.reply, :error)
+        @test take!(events) isa DeviceError
+        @test !isready(events) # no false success on rejected stop
+
+        put!(commands, StopStab())
+        put!(take!(pd).reply, :ok)
+        @test !take!(events).active
+        for value in (NaN, Inf, -1.0, 10.1)
+            put!(commands, SetTargetPower(value))
+            @test take!(events) isa DeviceError
+            @test !isready(pd)
         end
-        @test timedwait(() -> !isopen(power.reply), 1.0) == :ok
+
+        put!(commands, StartStab())
+        put!(take!(pd).reply, :ok)
+        @test take!(events).active
+        close(commands)
+        stop = take!(pd)
+        @test (stop.name, stop.value) == (:stabilization, false)
+        put!(stop.reply, :ok)
+        @test !take!(events).active
+        wait(task)
         @test !isready(ell)
     finally
-        close(commands)
+        isopen(commands) && close(commands)
+        close(pd)
         wait(task)
     end
 end
@@ -545,3 +509,6 @@ end
     close(commands)
     @test _request!(commands, reply -> ReadSignal(:power, reply)) === :closed
 end
+
+include("esp32_serial.jl")
+include("esp32_integration.jl")

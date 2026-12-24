@@ -155,6 +155,9 @@ function devices_ready(hub::DeviceHub)::Bool
     !isempty(st) && all(v -> v.connected && v.initialized && v.healthy, values(st))
 end
 
+# Drivers with ambiguous completion must opt out of automatic recovery/replay.
+retry_after_error(dev, ex) = true
+
 function device_loop(raw_dev, name::Symbol=:device)
     cmd_ch = raw_dev.device_cmd
     event_ch = raw_dev.device_events
@@ -308,7 +311,7 @@ function device_loop(raw_dev, name::Symbol=:device)
                 if result === :timeout || result isa Exception
                     healthy = false
                     # A timed-out write may already have reached the instrument.
-                    if result isa Exception && !cancelled() && _recover!(cmd.source) && !cancelled()
+                    if result isa Exception && retry_after_error(dev, result) && !cancelled() && _recover!(cmd.source) && !cancelled()
                         result = call_with_timeout(operation, t)
                     end
                 end

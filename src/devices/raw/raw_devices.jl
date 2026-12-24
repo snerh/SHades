@@ -7,9 +7,8 @@ import JSON
 const RAW_DIR = @__DIR__
 const DEFAULT_ELL_PRESET = joinpath(RAW_DIR, "ELL_preset.json")
 const DEFAULT_SOL_CONF_DIR = RAW_DIR
-const DEFAULT_ELL_PORT = get(ENV, "SHADES_ELL_PORT", "COM4")
+const DEFAULT_ELL_PORT = get(ENV, "SHADES_ESP32_PORT", get(ENV, "SHADES_ELL_PORT", "COM4"))
 const DEFAULT_SOL_PORT = get(ENV, "SHADES_SOL_PORT", "COM5")
-const DEFAULT_POWER_WEB_IP = get(ENV, "SHADES_POWER_WEB_IP", "192.168.1.77")
 const DEFAULT_PSI_IP = get(ENV, "SHADES_PSI_IP", "192.168.240.181")
 const DEFAULT_PSI_LIBPATH = get(ENV, "SHADES_PSI_LIBPATH", joinpath(RAW_DIR, "psi_ccd5.dll"))
 const DEFAULT_ORPHEUS_TEST = lowercase(strip(get(ENV, "SHADES_ORPHEUS_TEST", "false"))) in ("1", "true", "yes", "y")
@@ -17,6 +16,8 @@ const DEFAULT_ORPHEUS_IP = get(ENV, "SHADES_ORPHEUS_IP", "")
 const DEFAULT_ORPHEUS_PORT = get(ENV, "SHADES_ORPHEUS_PORT", "")
 const DEFAULT_ORPHEUS_ID = get(ENV, "SHADES_ORPHEUS_ID", "")
 
+include(joinpath(RAW_DIR, "ESP32Serial.jl"))
+DeviceManager.retry_after_error(::ESP32Serial.Handle, ex) = false
 include(joinpath(RAW_DIR, "Power_web.jl"))
 include(joinpath(RAW_DIR, "ELL.jl"))
 include(joinpath(RAW_DIR, "Orpheus.jl"))
@@ -188,14 +189,25 @@ function _make_device(
     )
 end
 
-function PowerWebDevice(; ip::AbstractString=DEFAULT_POWER_WEB_IP, timeout_s::Float64=5.0)
+function PowerWebDevice(; port::AbstractString=DEFAULT_ELL_PORT, timeout_s::Float64=45.0)
     state = PowerMeterState(0.0001)
 
-    connect_device = () -> ip
+    connect_device = () -> try
+        Power.open(port)
+    catch ex
+        throw(_serial_connect_error("esp32", port, ex))
+    end
     init_device = dev -> :ok
     set_param = (dev, name, value) -> begin
         if name == :target_power
-            state.target_power = Float64(value)
+            state.target_power = Power.set_target(dev, value; timeout_s)
+        elseif name == :stabilization
+            if Bool(value)
+                Power.set_target(dev, state.target_power; timeout_s)
+                Power.start(dev; timeout_s)
+            else
+                Power.stop(dev; timeout_s)
+            end
         end
         return :ok
     end
@@ -204,15 +216,22 @@ function PowerWebDevice(; ip::AbstractString=DEFAULT_POWER_WEB_IP, timeout_s::Fl
             return state.target_power
         elseif name == :power
             try
-                return Power.get_pow(; ip=dev, timeout_s=Int64(round(timeout_s)))
+                return Power.get_pow(dev; timeout_s=timeout_s)
             catch ex
-                throw(ErrorException("Failed to read power from Power_web at $(repr(dev)): $(sprint(showerror, ex))"))
+                throw(ErrorException("Failed to read power from ESP32 on $(repr(port)): $(sprint(showerror, ex))"))
             end
         end
         return nothing
     end
-    abort_device = dev -> nothing
-    close_device = dev -> nothing
+    abort_device = dev -> Power.stop(dev; timeout_s)
+    close_device = dev -> begin
+        dev.closed && return nothing
+        try
+            Power.stop(dev; timeout_s)
+        finally
+            Power.close(dev)
+        end
+    end
 
     return _make_device(connect_device, init_device, set_param, read_signal, abort_device, close_device; timeout_s=timeout_s)
 end
@@ -309,12 +328,12 @@ function SpectrometerDevice(; port::AbstractString=DEFAULT_SOL_PORT, conf_dir::A
     return _make_device(connect_device, init_device, set_param, read_signal, abort_device, close_device; timeout_s=timeout_s)
 end
 
-function EllDevice(; port::AbstractString=DEFAULT_ELL_PORT, preset_path::AbstractString=DEFAULT_ELL_PRESET, timeout_s::Float64=120.0)
+function EllDevice(; port::AbstractString=DEFAULT_ELL_PORT, preset_path::AbstractString=DEFAULT_ELL_PRESET, timeout_s::Float64=120.0, apply_preset_offsets::Bool=false)
     preset = load_ell_preset(preset_path)
     did_initial_home = Ref(false)
 
     function _apply_home(dev, addr::Int, home_deg::Float64)
-        ELL.set_offset(dev, addr, deg2rad(home_deg))
+        apply_preset_offsets && ELL.set_offset(dev, addr, deg2rad(home_deg))
         ELL.home(dev, addr)
         ELL.wait_ready(dev, addr; timeout=timeout_s)
         return nothing
@@ -339,6 +358,7 @@ function EllDevice(; port::AbstractString=DEFAULT_ELL_PORT, preset_path::Abstrac
         throw(_serial_connect_error("ell", port, ex))
     end
     init_device = dev -> begin
+        Power.command(dev, "@ID $(ELL.address(preset.power_addr))")
         if !did_initial_home[]
             _apply_home(dev, preset.power_addr, preset.power_home_deg)
             _apply_home(dev, preset.polarizer_addr, preset.polarizer_home_deg)
@@ -464,7 +484,7 @@ function build_real_devices(
     ;
     ell_port::AbstractString=DEFAULT_ELL_PORT,
     ell_preset_path::AbstractString=DEFAULT_ELL_PRESET,
-    power_web_ip::AbstractString=DEFAULT_POWER_WEB_IP,
+    apply_preset_offsets::Bool=false,
     sol_port::AbstractString=DEFAULT_SOL_PORT,
     sol_conf_dir::AbstractString=DEFAULT_SOL_CONF_DIR,
     psi_ip::AbstractString=DEFAULT_PSI_IP,
@@ -476,9 +496,9 @@ function build_real_devices(
 )
     laser = LaserDevice(; test=orpheus_test, ip=orpheus_ip, port=orpheus_port, id=orpheus_id)
     spec = SpectrometerDevice(; port=sol_port, conf_dir=sol_conf_dir)
-    ell = EllDevice(; port=ell_port, preset_path=ell_preset_path)
+    ell = EllDevice(; port=ell_port, preset_path=ell_preset_path, apply_preset_offsets=apply_preset_offsets)
     cam = CameraDevice(; ip=psi_ip, psi_libpath=psi_libpath)
-    pd = PowerWebDevice(; ip=power_web_ip)
+    pd = PowerWebDevice(; port=ell_port)
 
     devices = RawDevice[laser, spec, ell, cam, pd]
     hub = DeviceHub(Dict(
